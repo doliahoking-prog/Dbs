@@ -1,0 +1,232 @@
+name: Build Riva Debian Arm64 Rootfs
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-debian:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build minimal Debian arm64 rootfs with apps, WiFi, BT, and Phosh-like shortcuts
+        run: |
+          set -euo pipefail
+          rm -rf debian_work out /tmp/deb_build
+          mkdir -p debian_work out /tmp/deb_build
+
+          SUDO=""
+          if command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+          fi
+
+          # 1. Siapkan debootstrap dan dukungan emulasi arm64 di runner
+          $SUDO apt-get update
+          $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            debootstrap qemu-user-static binfmt-support ca-certificates curl tar gzip xz-utils
+
+          if [ -x /usr/sbin/update-binfmts ]; then
+            $SUDO update-binfmts --enable qemu-aarch64 2>/dev/null || true
+          fi
+
+          # 2. Bangun base Debian arm64 minimal (bookworm / trixie)
+          $SUDO debootstrap --arch=arm64 --variant=minbase bookworm debian_work http://deb.debian.org/debian
+
+          cleanup_mounts() {
+            $SUDO umount -lf debian_work/dev/pts 2>/dev/null || true
+            $SUDO umount -lf debian_work/dev 2>/dev/null || true
+            $SUDO umount -lf debian_work/proc 2>/dev/null || true
+            $SUDO umount -lf debian_work/sys 2>/dev/null || true
+          }
+          trap cleanup_mounts EXIT
+
+          $SUDO cp -f /etc/resolv.conf debian_work/etc/resolv.conf
+          $SUDO mount --bind /dev debian_work/dev
+          $SUDO mkdir -p debian_work/dev/pts
+          $SUDO mount --bind /dev/pts debian_work/dev/pts
+          $SUDO mount -t proc proc debian_work/proc
+          $SUDO mount -t sysfs sysfs debian_work/sys
+
+          # 3. Pasang paket inti, terminal ringan, mpv, file manager, dan firefox-esr
+          $SUDO chroot debian_work /bin/sh -c '
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              foot xterm mpv thunar pcmanfm firefox-esr \
+              wpasupplicant wireless-tools bluez dbus \
+              ca-certificates curl
+            apt-get clean
+            rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/*
+          '
+
+          cleanup_mounts
+          trap - EXIT
+
+          # 4. Pastikan folder akses cepat & direktori jaringan/modul tersedia
+          $SUDO mkdir -p debian_work/etc/wpa_supplicant \
+                         debian_work/usr/local/bin \
+                         debian_work/usr/share/applications \
+                         debian_work/lib/modules \
+                         debian_work/lib/firmware \
+                         debian_work/var/log \
+                         debian_work/home/user/Desktop \
+                         debian_work/root/Desktop
+
+          # 5. Unduh & pasang LocalSend Linux arm64 bila belum ada
+          if ! find debian_work/usr/bin debian_work/usr/local/bin debian_work/opt -iname "*localsend*" 2>/dev/null | grep -q .; then
+            LS_URL="$(curl -fsSL https://api.github.com/repos/localsend/localsend/releases/latest \
+              | grep -oE 'https://[^"]+linux[^"]*arm[-_]?64[^"]*\.tar\.gz' | head -n 1 || true)"
+            [ -z "$LS_URL" ] && LS_URL="https://github.com/localsend/localsend/releases/download/v1.19.0/LocalSend-1.19.0-linux-arm-64.tar.gz"
+            mkdir -p /tmp/deb_build/ls
+            $SUDO mkdir -p debian_work/opt/localsend
+            if curl -fsSL "$LS_URL" -o /tmp/deb_build/ls/ls.tar.gz; then
+              $SUDO tar -xzf /tmp/deb_build/ls/ls.tar.gz -C debian_work/opt/localsend --strip-components=1 2>/dev/null || \
+              $SUDO tar -xzf /tmp/deb_build/ls/ls.tar.gz -C debian_work/opt/localsend 2>/dev/null || true
+              LS_BIN="$(find debian_work/opt/localsend -type f \( -name "localsend_app" -o -name "localsend" \) | head -n 1 || true)"
+              if [ -n "$LS_BIN" ]; then
+                $SUDO chmod +x "$LS_BIN"
+                $SUDO ln -sf "/opt/localsend/${LS_BIN#debian_work/opt/localsend/}" debian_work/usr/local/bin/localsend
+              fi
+            fi
+          fi
+
+          # 6. Launcher terminal ringan prioritas root (foot -> xterm -> sh) & shortcut bergaya Phosh
+          $SUDO tee debian_work/usr/local/bin/terminal >/dev/null << 'EOF'
+          #!/bin/sh
+          for t in /usr/bin/foot /usr/bin/xterm; do
+            if [ -x "$t" ]; then
+              if command -v sudo >/dev/null 2>&1; then
+                exec sudo "$t" "$@"
+              elif command -v su >/dev/null 2>&1; then
+                exec su - root -c "$t $*"
+              else
+                exec "$t" "$@"
+              fi
+            fi
+          done
+          exec /bin/sh -l
+          EOF
+          $SUDO chmod 755 debian_work/usr/local/bin/terminal
+
+          $SUDO tee debian_work/usr/local/bin/firefox >/dev/null << 'EOF'
+          #!/bin/sh
+          for b in /usr/bin/firefox-esr /usr/bin/firefox /usr/bin/chromium /usr/bin/x-www-browser; do
+            [ -x "$b" ] && exec "$b" "$@"
+          done
+          echo "Firefox not found"
+          EOF
+          $SUDO chmod 755 debian_work/usr/local/bin/firefox
+
+          $SUDO tee debian_work/usr/local/bin/files-app >/dev/null << 'EOF'
+          #!/bin/sh
+          for fm in /usr/bin/thunar /usr/bin/pcmanfm; do
+            [ -x "$fm" ] && exec "$fm" "$@"
+          done
+          exec /usr/local/bin/terminal
+          EOF
+          $SUDO chmod 755 debian_work/usr/local/bin/files-app
+
+          for item in \
+            "01-terminal|Terminal|/usr/local/bin/terminal|utilities-terminal" \
+            "02-firefox|Firefox|/usr/local/bin/firefox|firefox-esr" \
+            "03-localsend|LocalSend|/usr/local/bin/localsend|localsend" \
+            "04-mpv|Media (mpv)|/usr/bin/mpv --player-operation-mode=pseudo-gui|mpv" \
+            "05-files|Files|/usr/local/bin/files-app|system-file-manager"
+          do
+            IFS='|' read -r fn nm ex ic <<EOF
+$item
+EOF
+            $SUDO tee "debian_work/usr/share/applications/${fn}.desktop" >/dev/null <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=${nm}
+Exec=${ex}
+Icon=${ic}
+Terminal=false
+EOF
+            $SUDO cp -f "debian_work/usr/share/applications/${fn}.desktop" \
+                         debian_work/home/user/Desktop/ \
+                         debian_work/root/Desktop/
+          done
+
+          # 7. Salin modul & firmware Wi-Fi yang ada di repository
+          find . -maxdepth 6 \
+            \( -iname "*wlan*.ko" -o -iname "*wcnss*.ko" -o -iname "*pronto*.ko" -o -iname "*cfg80211*.ko" -o -iname "*mac80211*.ko" \) \
+            ! -path "./.git/*" ! -path "./debian_work/*" ! -path "./out/*" \
+            -exec $SUDO cp -f {} debian_work/lib/modules/ \; 2>/dev/null || true
+
+          for fw_dir in firmware lib/firmware; do
+            if [ -d "$fw_dir" ]; then
+              $SUDO cp -rf "$fw_dir"/* debian_work/lib/firmware/ 2>/dev/null || true
+            fi
+          done
+
+          # 8. Konfigurasi Wi-Fi "AK" (12378900), DNS, dan auto-start Bluetooth mouse MN-B398
+          $SUDO tee debian_work/etc/wpa_supplicant/ak.conf >/dev/null << 'EOF'
+          ctrl_interface=/run/wpa_supplicant
+          update_config=1
+
+          network={
+              ssid="AK"
+              psk="12378900"
+              key_mgmt=WPA-PSK
+          }
+          EOF
+
+          $SUDO tee debian_work/etc/resolv.conf >/dev/null << 'EOF'
+          nameserver 1.1.1.1
+          nameserver 8.8.8.8
+          EOF
+
+          $SUDO tee debian_work/usr/local/bin/riva-auto.sh >/dev/null << 'EOF'
+          #!/bin/sh
+          {
+            echo "=== RIVA DEBIAN AUTO ==="
+            date
+            KVER="$(uname -r)"
+            for mod_dir in "/lib/modules/$KVER" "/lib/modules"; do
+              if [ -d "$mod_dir" ]; then
+                for ko in "$mod_dir"/cfg80211*.ko "$mod_dir"/mac80211*.ko "$mod_dir"/wcnss*.ko "$mod_dir"/pronto*.ko "$mod_dir"/wlan*.ko; do
+                  [ -f "$ko" ] && (modprobe "$(basename "$ko" .ko)" 2>/dev/null || insmod "$ko" 2>/dev/null || true)
+                done
+              fi
+            done
+            depmod -a 2>/dev/null || true
+
+            ip link set wlan0 up 2>&1 || true
+            pkill -f "wpa_supplicant.*wlan0" 2>/dev/null || true
+            wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ak.conf 2>&1 || true
+            sleep 3
+            (dhclient wlan0 || udhcpc -i wlan0 || dhcpcd wlan0 || true) 2>&1
+            ip addr show wlan0 2>&1 || true
+
+            rfkill unblock all 2>&1 || true
+            (service bluetooth start 2>/dev/null || systemctl start bluetooth 2>/dev/null || bluetoothd 2>/dev/null || true)
+            sleep 2
+            (hciconfig hci0 up 2>/dev/null || btattach -B /dev/ttyMSM1 -P h4 -s 115200 >/dev/null 2>&1 || true)
+            printf "power on\ntrust D9:36:30:0A:31:15\nconnect D9:36:30:0A:31:15\nquit\n" | bluetoothctl 2>&1 || true
+          } > /var/log/riva-auto.log 2>&1
+          EOF
+          $SUDO chmod 755 debian_work/usr/local/bin/riva-auto.sh
+
+          if [ -f debian_work/etc/rc.local ]; then
+            $SUDO sed -i '/riva-auto.sh/d' debian_work/etc/rc.local
+            $SUDO sed -i '/^exit 0$/i /usr/local/bin/riva-auto.sh &' debian_work/etc/rc.local
+          fi
+
+          # Jangan menimpa xfce4-panel.xml dan bersihkan file lama yang bentrok
+          $SUDO rm -f debian_work/home/user/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml \
+                      debian_work/root/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml \
+                      debian_work/etc/wpa_supplicant/wpa_supplicant-wlan0.conf \
+                      debian_work/var/log/riva-auto.log \
+                      debian_work/var/log/ak-net-ui.log 2>/dev/null || true
+
+          $SUDO tar -C debian_work -czf out/riva-debian-rootfs.tar.gz .
+          ls -lh out/riva-debian-rootfs.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: riva-debian-rootfs
+          path: out/riva-debian-rootfs.tar.gz
